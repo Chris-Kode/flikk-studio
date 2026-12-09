@@ -273,7 +273,8 @@ pub trait AnalysisService: Send + Sync {
     }
     /// The words of `script`, written in `marks` and said in the file at `path`, with where each
     /// is said there: as a voiceover's words are timed. Slow: it decodes
-    /// the file and runs the aligner when it is downloaded.
+    /// the file and hears it with the transcription model when that is
+    /// downloaded.
     fn time_script(
         &self,
         _path: &Path,

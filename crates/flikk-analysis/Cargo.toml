@@ -4,13 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["whisper", "aligner", "diarizer", "sounds", "subjects", "interpolation", "people", "depth"]
-# Local transcription with whisper.cpp; without it the transcript step is
-# reported as unavailable and only voice activity and shot changes run.
-whisper = ["flikk-models/whisper"]
-# Word times from a forced-alignment model; without it word edges are
-# measured on the audio levels alone.
-aligner = ["flikk-models/aligner"]
+default = ["speech", "diarizer", "sounds", "subjects", "interpolation", "people", "depth"]
+# Voice activity and local transcription with transcribe.cpp; without it
+# the transcript step is reported as unavailable, and an energy VAD finds
+# the speech.
+speech = ["flikk-models/speech"]
 # Speakers told apart by pyannote's segmentation model and WeSpeaker
 # voiceprints; without it every word is "Speaker 1".
 diarizer = ["flikk-models/diarizer"]

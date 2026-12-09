@@ -26,8 +26,8 @@ flikk-gpu = { path = "crates/flikk-gpu" }
 flikk-html = { path = "crates/flikk-html" }
 flikk-models = { path = "crates/flikk-models" }
 
-# whisper.cpp is unusably slow as a CMake Debug build.
-[profile.dev.package.whisper-rs-sys]
+# transcribe.cpp is unusably slow as a CMake Debug build.
+[profile.dev.package.transcribe-cpp-sys]
 opt-level = 3
 
 # Decoding HTML frames (flikk-html) is several times slower unoptimized.

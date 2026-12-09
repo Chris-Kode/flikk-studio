@@ -29,7 +29,7 @@ qoi = "0.4"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
-# Whisper on the GPU: Metal on macOS; Vulkan on Windows and Linux, for any
+# Transcription on the GPU: Metal on macOS; Vulkan on Windows and Linux, for any
 # vendor's GPU; without a GPU, or on Windows without Vulkan, the CPU. On
 # macOS subject masks run on MLX, on the GPU too, and slow motion and depth
 # on Core ML.

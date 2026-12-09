@@ -900,7 +900,7 @@ impl Welcome {
         setup_row("Models", h_flex().gap(px(12.)).child(count).child(control))
     }
 
-    /// Whisper small or large, each with its size. Held while the models
+    /// Transcription small or large, each with its size. Held while the models
     /// download, so the total stays what is fetched.
     fn transcription_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state(cx).read(cx);

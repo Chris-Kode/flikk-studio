@@ -27,7 +27,7 @@ pub struct Speech {
 }
 
 /// The runner of `model`, one of [`MODELS`].
-#[cfg(feature = "whisper")]
+#[cfg(feature = "speech")]
 pub fn runner(model: &Model) -> Box<dyn VoiceActivity> {
     match model.id {
         silero::ID => Box::<silero::Silero>::default(),

@@ -1,7 +1,7 @@
 //! Transcription: the words said in the stretches voice activity found,
-//! with their times, and the language they are in.
+//! each with where it starts and ends.
 
-pub mod whisper;
+pub mod cohere;
 
 use crate::Model;
 use anyhow::Result;
@@ -11,15 +11,16 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// The models that can do it, the default first.
-pub const MODELS: &[&Model] = &whisper::SIZES;
+pub const MODELS: &[&Model] = &cohere::SIZES;
 
 /// Turns speech into words.
 pub trait Transcriber: Send + Sync {
-    /// The words in the stretches `speech` (in samples) of
+    /// The words in the stretches `speech` (in samples, in order) of
     /// [`SPEECH_RATE`](crate::SPEECH_RATE) mono `audio`. `language` is an
-    /// ISO 639-1 hint; `None` detects it. On the GPU each stretch is heard
-    /// in a turn of `unit` (`flikk_os::gpu`), and it fails with "canceled"
-    /// once that is cancelled while it waits.
+    /// ISO 639-1 hint; without one, or with one the model does not know,
+    /// the model tells the language on its own. On the GPU the speech is
+    /// heard in turns of `unit` (`flikk_os::gpu`), and it fails with
+    /// "canceled" once that is cancelled.
     fn transcribe(
         &self,
         audio: &[f32],
@@ -36,18 +37,20 @@ pub trait Transcriber: Send + Sync {
 /// Takes 0..1, from whichever thread the model reports on.
 pub type Progress = Arc<dyn Fn(f32) + Send + Sync>;
 
-/// Recognized words and the detected (or given) language.
+/// Recognized words, and their language when it is known.
 pub struct Transcribed {
-    pub language: String,
+    /// The language given, or the one the words are plainly written in.
+    /// `None` when the model told it on its own: it does not say which.
+    pub language: Option<&'static str>,
     pub words: Vec<Word>,
 }
 
 /// The runner of `model`, one of [`MODELS`].
-#[cfg(feature = "whisper")]
+#[cfg(feature = "speech")]
 pub fn runner(model: &Model) -> Box<dyn Transcriber> {
     match model.id {
-        id if whisper::SIZES.iter().any(|m| m.id == id) => {
-            Box::new(whisper::Whisper::new(&model.files[0]))
+        id if cohere::SIZES.iter().any(|m| m.id == id) => {
+            Box::new(cohere::Cohere::new(&model.files[0]))
         }
         id => unreachable!("{id} is not a transcription model"),
     }

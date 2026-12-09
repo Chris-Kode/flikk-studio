@@ -1,8 +1,6 @@
-//! Byte-level BPE tokenizers in GPT-2's scheme, shared by models of two
-//! tasks: Qwen's for the units the aligner is given (letters, digits and
-//! apostrophes only, see `word_timing::qwen3_aligner`), and RoBERTa's for
-//! the text of a sound search (`sound_search::clap`). Their
-//! pre-tokenizers reduce to a few rules instead of a regex.
+//! A byte-level BPE tokenizer in GPT-2's scheme: RoBERTa's, for the text
+//! of a sound search (`sound_search::clap`). Its pre-tokenizer reduces to
+//! a few rules instead of a regex.
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -40,20 +38,8 @@ impl Bpe {
         })
     }
 
-    /// Token ids of `unit`, as the tokenizer gives them for it standing
-    /// between two special tokens.
-    #[cfg_attr(not(feature = "aligner"), allow(dead_code))]
-    pub fn encode(&self, unit: &str) -> Vec<i64> {
-        let text: String = unit.nfc().collect();
-        pieces(&text)
-            .into_iter()
-            .flat_map(|piece| self.merge(piece))
-            .collect()
-    }
-
     /// Token ids of `text` as RoBERTa's tokenizer splits it, without the
     /// `<s>` and `</s>` around it.
-    #[cfg_attr(not(feature = "sounds"), allow(dead_code))]
     pub fn encode_text(&self, text: &str) -> Vec<i64> {
         let text: String = text.nfc().collect();
         spaced_pieces(&text)
@@ -96,68 +82,7 @@ impl Bpe {
     }
 }
 
-/// Qwen2's pre-tokenizer, `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+…`,
-/// on text without spaces.
-#[cfg_attr(not(feature = "aligner"), allow(dead_code))]
-fn pieces(text: &str) -> Vec<&str> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let letter = |i: usize| {
-        chars
-            .get(i)
-            .is_some_and(|c| c.1.is_alphabetic() && !c.1.is_numeric())
-    };
-    let other = |i: usize| {
-        chars
-            .get(i)
-            .is_some_and(|c| !c.1.is_alphabetic() && !c.1.is_numeric())
-    };
-    let letters_from = |mut j: usize| {
-        while letter(j) {
-            j += 1;
-        }
-        j
-    };
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i].1;
-        let next = if c.is_numeric() {
-            i + 1
-        } else if letter(i) {
-            letters_from(i)
-        } else {
-            let ahead: String = chars[i + 1..]
-                .iter()
-                .take(2)
-                .map(|c| c.1.to_ascii_lowercase())
-                .collect();
-            let contraction = match () {
-                _ if c != '\'' => 0,
-                _ if ["re", "ve", "ll"].iter().any(|s| ahead.starts_with(s)) => 3,
-                _ if ahead.starts_with(['s', 't', 'm', 'd']) => 2,
-                _ => 0,
-            };
-            if contraction > 0 {
-                i + contraction
-            } else if letter(i + 1) {
-                letters_from(i + 1)
-            } else {
-                let mut j = i + 1;
-                while other(j) {
-                    j += 1;
-                }
-                j
-            }
-        };
-        let end = chars.get(next).map_or(text.len(), |c| c.0);
-        out.push(&text[chars[i].0..end]);
-        i = next;
-    }
-    out
-}
-
 /// GPT-2's pre-tokenizer, `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
-#[cfg_attr(not(feature = "sounds"), allow(dead_code))]
 fn spaced_pieces(text: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let class = |i: usize| -> u8 {
