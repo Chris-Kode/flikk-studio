@@ -222,13 +222,12 @@ fn builder() -> Result<SessionBuilder> {
         .map_err(|e| anyhow!("{e}"))?
         .with_intra_threads(threads())
         .map_err(|e| anyhow!("{e}"))?
-        // Idle threads would spin and slow a Whisper job running next to
-        // this one.
+        // Idle threads would spin and slow a transcription running next
+        // to this one.
         .with_intra_op_spinning(false)
         .map_err(|e| anyhow!("{e}"))?
         // Repacked weights cost memory for no speed gain here, and an
-        // arena would keep each run's working memory (500 MB for 30 s of
-        // audio in the aligner) for good.
+        // arena would keep each run's working memory for good.
         .with_prepacking(false)
         .map_err(|e| anyhow!("{e}"))
 }

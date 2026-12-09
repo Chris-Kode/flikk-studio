@@ -1,11 +1,10 @@
 //! Word edges measured on the audio.
 //!
-//! Whisper's word times are estimates, and its own refinement keeps only
-//! the loud core of each word (it snaps to half the local mean energy), so
-//! starts come late and ends early: a cut placed on them clips the word.
-//! Here each pair of neighbouring words is measured again on 10 ms levels
-//! against the local noise floor. Their edges move to the pause between
-//! them or, where they run together, meet at the quietest frame.
+//! A script's words that nothing heard have only rough times
+//! ([`spread`]): a cut placed on them clips the word. Here each pair of
+//! neighbouring words is measured on 10 ms levels against the local noise
+//! floor. Their edges move to the pause between them or, where they run
+//! together, meet at the quietest frame.
 
 use crate::ffmpeg::SAMPLE_RATE;
 use crate::vad::frame_stats;
@@ -29,15 +28,15 @@ const FLOOR_SPAN: usize = 1000;
 const FLOOR_STEP: usize = 100;
 /// Shortest pause between words: 30 ms.
 const MIN_PAUSE: usize = 3;
-/// Farthest an edge moves from Whisper's: 0.5 s.
+/// Farthest an edge moves from where it was: 0.5 s.
 const REACH: usize = 50;
-/// Where words run together, how far from Whisper's boundary to look for
-/// the quietest frame: 60 ms.
+/// Where words run together, how far from their boundary to look for the
+/// quietest frame: 60 ms.
 const TIGHT_REACH: usize = 6;
 
 /// Rough times for `words`, read in order from `from` to `end`: the
 /// `speech` in there shared out by how long each word is written. Enough
-/// for the aligner or [`refine`] to find them around.
+/// for [`refine`] to find them around.
 pub fn spread(words: &mut [Word], speech: &[TimeRange], from: Time, end: Time) {
     let rest = TimeRange::new(from.min(end), end);
     let mut heard: Vec<TimeRange> = speech
@@ -118,7 +117,7 @@ fn junction(words: &mut [Word], k: usize, levels: &Levels, sound: &[bool]) {
     let mid = |r: TimeRange| frame(Time(r.start.0 + (r.end.0 - r.start.0) / 2));
     let prev = k.checked_sub(1).map(|i| words[i].range);
     let next = words.get(k).map(|w| w.range);
-    // Whisper's end of one word and start of the next, often the same.
+    // The end of one word and the start of the next, often the same.
     let (gap_lo, gap_hi) = match (prev, next) {
         (Some(p), Some(q)) => (
             frame(p.end).min(frame(q.start)),
@@ -138,9 +137,9 @@ fn junction(words: &mut [Word], k: usize, levels: &Levels, sound: &[bool]) {
     }
     let pauses = pauses(&sound[lo..hi], lo);
     // A gap this short is not evidence of a pause.
-    let whisper_gap = gap_hi - gap_lo > 2 * TIGHT_REACH;
-    let found = if whisper_gap {
-        // Whisper heard nothing between the words: every pause inside that
+    let apart = gap_hi - gap_lo > 2 * TIGHT_REACH;
+    let found = if apart {
+        // Nothing was placed between the words: every pause inside that
         // gap belongs to it, and sound there (a breath, a cough) to neither.
         let inside: Vec<_> = pauses
             .iter()
@@ -148,12 +147,12 @@ fn junction(words: &mut [Word], k: usize, levels: &Levels, sound: &[bool]) {
             .collect();
         match (inside.first(), inside.last()) {
             (Some(first), Some(last)) => Some((first.0, last.1)),
-            // Sound all through the gap (music, noise): keep Whisper's.
+            // Sound all through the gap (music, noise): keep the edges.
             _ => return,
         }
     } else {
-        // The pause nearest Whisper's boundary, if it is longer than it
-        // is far away.
+        // The pause nearest the boundary, if it is longer than it is far
+        // away.
         let distance =
             |&(s, e): &(usize, usize)| gap_lo.saturating_sub(e).max(s.saturating_sub(gap_hi));
         pauses
@@ -177,7 +176,7 @@ fn junction(words: &mut [Word], k: usize, levels: &Levels, sound: &[bool]) {
             (s, e)
         }
         // The words run together: they meet at the quietest frame near
-        // Whisper's boundary.
+        // their boundary.
         None if prev.is_some() && next.is_some() => {
             let from = lo.max(gap_lo.saturating_sub(TIGHT_REACH));
             let to = hi.min(gap_hi + TIGHT_REACH + 1);

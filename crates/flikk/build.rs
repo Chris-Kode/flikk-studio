@@ -1,4 +1,4 @@
-//! On Windows the Vulkan loader whisper.cpp links, `vulkan-1.dll`, is
+//! On Windows the Vulkan loader transcribe.cpp links, `vulkan-1.dll`, is
 //! loaded on first use, so the editor starts on a machine without it
 //! (`src/vulkan_fallback.rs`). On Linux ONNX Runtime's WebGPU links Dawn,
 //! which cargo puts beside the binary.

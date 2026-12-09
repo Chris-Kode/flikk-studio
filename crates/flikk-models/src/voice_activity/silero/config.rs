@@ -2,7 +2,7 @@
 
 use crate::{ModelFile, SPEECH_RATE};
 
-/// Silero VAD as ggml, which whisper.cpp runs.
+/// Silero VAD as whisper.cpp's ggml file, which transcribe.cpp runs too.
 pub const FILE: ModelFile = ModelFile {
     name: "ggml-silero-v6.2.0.bin",
     url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
@@ -23,8 +23,9 @@ pub const WARM_UP: usize = 32 * WINDOW;
 /// Speech starts where Silero is sure of it and lasts until it doubts it.
 pub const THRESHOLD: f32 = 0.5;
 pub const DOUBT: f32 = THRESHOLD - 0.15;
-/// faster-whisper's VAD filter for the stretches Whisper hears: they end
-/// once Silero has doubted the speech for 2 s, and take 400 ms either side.
+/// faster-whisper's VAD filter for the stretches a transcriber hears: they
+/// end once Silero has doubted the speech for 2 s, and take 400 ms either
+/// side.
 pub const MIN_SILENCE: usize = 2 * SPEECH_RATE as usize;
 pub const SPEECH_PAD: usize = SPEECH_RATE as usize * 400 / 1000;
 /// Too small a model to gain from threads: one runs three times faster

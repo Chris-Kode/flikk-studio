@@ -9,11 +9,13 @@ fi
 cd "${CLAUDE_PROJECT_DIR:-$(dirname "$0")/..}"
 cargo fetch --locked
 
-# whisper.cpp's Vulkan backend needs the shader compiler and headers to build.
-if ! command -v glslc >/dev/null && command -v apt-get >/dev/null; then
-  apt-get install -y -q glslc libvulkan-dev >/dev/null 2>&1 \
-    || { apt-get update -q >/dev/null 2>&1 && apt-get install -y -q glslc libvulkan-dev >/dev/null 2>&1; } \
-    || echo "glslc not installed; Whisper's Vulkan backend will not build" >&2
+# transcribe.cpp's Vulkan backend needs the shader compiler and headers to build.
+vulkan_build="glslc libvulkan-dev spirv-headers"
+if ! { command -v glslc && [ -e /usr/include/spirv/unified1/spirv.h ]; } >/dev/null \
+  && command -v apt-get >/dev/null; then
+  apt-get install -y -q $vulkan_build >/dev/null 2>&1 \
+    || { apt-get update -q >/dev/null 2>&1 && apt-get install -y -q $vulkan_build >/dev/null 2>&1; } \
+    || echo "$vulkan_build not installed; transcribe.cpp's Vulkan backend will not build" >&2
 fi
 
 # Software Vulkan (lavapipe) so the GPUI window opens under Xvfb for screenshots:

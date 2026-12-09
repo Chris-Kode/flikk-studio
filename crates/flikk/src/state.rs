@@ -197,6 +197,7 @@ impl EditorState {
         flikk_models::restore_picks(
             &persistence::with_store(|s| s.model_picks()).unwrap_or_default(),
         );
+        flikk_models::remove_retired();
         let cloud = Arc::new(flikk_cloud::Cloud::new(
             persistence::with_store(|s| s.cloud_settings()).unwrap_or_default(),
         ));

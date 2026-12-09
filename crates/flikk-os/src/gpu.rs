@@ -1,6 +1,6 @@
 //! GPU work taking turns, and the list of what takes them.
 //!
-//! Flikk's GPU users sit on separate APIs (wgpu, ONNX Runtime, Whisper,
+//! Flikk's GPU users sit on separate APIs (wgpu, ONNX Runtime, transcribe.cpp,
 //! MLX), so they are coordinated here, on the CPU side, before each unit
 //! of work: one frame, one inference. A unit is a [`Turn`]. Work comes in
 //! three levels:

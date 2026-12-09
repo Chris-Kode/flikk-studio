@@ -1,23 +1,24 @@
 //! Silero's chance of speech in each window, heard twice (see
-//! [`BLOCK`]), read into tight speech ranges and the looser stretches
-//! Whisper hears.
+//! [`BLOCK`]), read into tight speech ranges and the looser stretches a
+//! transcriber hears.
 
 use super::config::{
     BLOCK, DOUBT, FILE, MIN_SILENCE, SPEECH_PAD, THREADS, THRESHOLD, WARM_UP, WINDOW,
 };
+use crate::transcribe;
 use crate::voice_activity::{Speech, VoiceActivity, ranges};
 use anyhow::{Context, Result};
 use flikk_core::time::{Time, TimeRange};
 use flikk_os::sync::lock;
 use std::ops::Range;
 use std::sync::Mutex;
-use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
+use transcribe_cpp::{VadOptions, VadSession, VadSessionOptions};
 
 /// The loaded model, shared by every job.
 #[derive(Default)]
 pub struct Silero {
     /// Hears one item at a time.
-    vad: Mutex<Option<WhisperVadContext>>,
+    vad: Mutex<Option<VadSession>>,
 }
 
 impl VoiceActivity for Silero {
@@ -33,21 +34,16 @@ impl VoiceActivity for Silero {
 impl Silero {
     /// Silero's chance of speech through 16 kHz mono `audio`.
     fn probabilities(&self, audio: &[f32], progress: &dyn Fn(f32)) -> Result<Heard> {
-        // Route whisper.cpp's chatter through `log` instead of stderr.
-        whisper_rs::install_logging_hooks();
         let mut vad = lock(&self.vad);
         // Its files were deleted: let go of it, and fail as if never there.
         if !super::MODEL.is_downloaded() {
             *vad = None;
         }
         if vad.is_none() {
-            let model = FILE.locate()?;
-            let path = model.to_str().context("model path is not valid UTF-8")?;
-            let mut params = WhisperVadContextParams::default();
-            params.set_n_threads(THREADS);
-            let loaded = WhisperVadContext::new(path, params).with_context(|| {
-                format!("could not load voice activity model {}", model.display())
-            })?;
+            let options = VadSessionOptions { n_threads: THREADS };
+            let loaded = transcribe::load(&FILE.locate()?, FILE.what)?
+                .vad_session_with(&options)
+                .context("could not start the voice activity model")?;
             *vad = Some(loaded);
         }
         let vad = vad.as_mut().expect("loaded above");
@@ -57,16 +53,20 @@ impl Silero {
                 len: 0,
             });
         }
-        vad.detect_speech(audio)
-            .context("voice activity detection failed")?;
-        let mut probs = vad.probabilities().to_vec();
+        // Each run starts afresh, and only its chances are read: the
+        // ranges are shaped here.
+        let mut chances = |audio: &[f32]| {
+            vad.run(audio, &VadOptions::default())
+                .map(|heard| heard.probs)
+                .context("voice activity detection failed")
+        };
+        let mut probs = chances(audio)?;
         progress(0.5);
         for from in (0..audio.len()).step_by(BLOCK) {
             let warm = from.saturating_sub(WARM_UP);
-            vad.detect_speech(&audio[warm..(from + BLOCK).min(audio.len())])
-                .context("voice activity detection failed")?;
-            let block = &vad.probabilities()[(from - warm) / WINDOW..];
-            for (p, &q) in probs[from / WINDOW..].iter_mut().zip(block) {
+            let block = chances(&audio[warm..(from + BLOCK).min(audio.len())])?;
+            let block = block.get((from - warm) / WINDOW..).unwrap_or_default();
+            for (p, &q) in probs.iter_mut().skip(from / WINDOW).zip(block) {
                 *p = p.max(q);
             }
             progress(0.5 + 0.5 * (from + BLOCK).min(audio.len()) as f32 / audio.len() as f32);
@@ -102,7 +102,7 @@ impl Heard {
         ranges(&voiced, WINDOW, self.len, Time::ZERO)
     }
 
-    /// The stretches of speech Whisper hears, in samples. They are at least
+    /// The stretches of speech a transcriber hears, in samples. They are at least
     /// [`MIN_SILENCE`] apart, so their padding never meets.
     fn stretches(&self) -> Vec<Range<usize>> {
         let len = self.len;

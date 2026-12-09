@@ -63,7 +63,7 @@ pub fn cache() -> PathBuf {
     sub("cache")
 }
 
-/// Whisper and other bundled models.
+/// The models that run on this machine, downloaded when asked for.
 pub fn models() -> PathBuf {
     sub("models")
 }

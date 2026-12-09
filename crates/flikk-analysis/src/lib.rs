@@ -1,4 +1,4 @@
-//! Local analysis: bundled Whisper transcription, voice activity, speakers,
+//! Local analysis: bundled transcription, voice activity, speakers,
 //! sounds, music and beats, sound vectors, shot changes, silences and
 //! loudness. Implements `flikk_core::services::AnalysisService`.
 //!
@@ -7,18 +7,17 @@
 //! agent ahead of those queued in the background (imports, generated
 //! media, library sounds), each in the order queued. Each runs the
 //! pipeline (audio → the speech Silero hears, or the energy VAD's without
-//! it, and levels → transcript of that speech → word times from the
-//! aligner, or word edges on the audio where it can't → the speech no word
-//! was heard in, heard again → speakers → sounds, music and sound vectors
-//! → beats → shot changes) and caches the result by fingerprint with the
-//! steps it covers, so an item is analyzed once (principle 4) until the
-//! user analyzes it again. A request for steps the result lacks runs only
-//! those parts (speech, the sound pass, shot changes) and adds them to it.
-//! Results of another [`ANALYSIS_VERSION`] are not read.
+//! it, and levels → transcript of that speech, each word with its times →
+//! speakers → sounds, music and sound vectors → beats → shot changes) and
+//! caches the result by fingerprint with the steps it covers, so an item
+//! is analyzed once (principle 4) until the user analyzes it again. A
+//! request for steps the result lacks runs only those parts (speech, the
+//! sound pass, shot changes) and adds them to it. Results of another
+//! [`ANALYSIS_VERSION`] are not read.
 //!
-//! Whisper built for a GPU hears each stretch of speech in a GPU turn
-//! (`flikk_os::gpu`), as a job listed "Transcription: " and the file, asked
-//! for or in the background as the analysis job is.
+//! A transcription model on the GPU hears each piece of speech in a GPU
+//! turn (`flikk_os::gpu`), as a job listed "Transcription: " and the file,
+//! asked for or in the background as the analysis job is.
 //!
 //! [`AnalysisService::cancel`] stops an item's jobs: one queued never runs,
 //! and one running stops at its next ffmpeg progress line or read, or
@@ -40,9 +39,10 @@
 //! to a provider, and analyzing the item adds the rest.
 //!
 //! A voiceover's words are its script ([`GenerationInfo::script`]), so
-//! nothing transcribes it and nothing goes to a provider: the aligner
-//! follows the script through the audio. It is analyzed as soon as it is
-//! made, so its models are optional too.
+//! nothing goes to a provider: the transcription model hears it only to
+//! tell when each word of the script is said ([`script`]). It is analyzed
+//! as soon as it is made, so its models are optional too: without them the
+//! words are placed on the audio levels.
 
 mod align;
 mod cache;
@@ -59,8 +59,6 @@ pub mod speakers;
 mod subjects;
 mod vad;
 
-#[cfg(feature = "aligner")]
-use flikk_core::analysis::Levels;
 use flikk_core::analysis::{
     ANALYSIS_VERSION, Analysis, AnalysisSteps, Loudness, Music, Sound, SoundVectors, Transcript,
     Word,
@@ -72,10 +70,10 @@ use flikk_core::model::{Fingerprint, MediaItem, MediaKind};
 use flikk_core::services::{
     AnalysisConfig, AnalysisService, Coverage, JobStatus, ServiceError, ServiceResult,
 };
-#[cfg(feature = "aligner")]
-use flikk_core::time::FLICKS_PER_SECOND;
 use flikk_core::time::{Time, TimeRange};
 use flikk_models::Task as ModelTask;
+use flikk_models::transcription::Transcribed;
+use flikk_os::gpu;
 use flikk_os::sync::lock;
 use speakers::{Diarizer, SingleSpeaker};
 use std::collections::{HashMap, HashSet};
@@ -124,7 +122,8 @@ pub struct AnalyzeOptions {
     /// first.
     pub audio_stream: Option<u32>,
     /// Spoken language from a source fact (ISO 639-1 or 639-2). Picks the
-    /// matching stream and skips Whisper's language detection.
+    /// matching stream, and is the language the words are heard in when
+    /// the transcription model knows it.
     pub language: Option<String>,
     /// Ignore cached results and analyze again.
     pub refresh: bool,
@@ -169,12 +168,10 @@ struct Shared {
     /// The steps a request asks for, by [`Hearing`], and when they were
     /// worked out: it looks for the models on disk.
     wanted: Mutex<[Option<(Instant, AnalysisSteps)>; Hearing::COUNT]>,
-    #[cfg(feature = "whisper")]
+    #[cfg(feature = "speech")]
     voice: Box<dyn flikk_models::voice_activity::VoiceActivity>,
-    #[cfg(feature = "whisper")]
+    #[cfg(feature = "speech")]
     transcriber: Picked<dyn flikk_models::transcription::Transcriber>,
-    #[cfg(feature = "aligner")]
-    aligner: Box<dyn flikk_models::word_timing::Aligner>,
     #[cfg(feature = "sounds")]
     sounds: sounds::SoundModels,
     /// Sound vectors read or made so far, by fingerprint; `None` when the
@@ -194,14 +191,14 @@ struct Cached {
 
 /// The runner of the model a task runs on, made again when the user picks
 /// another. A job keeps the runner it started with.
-#[cfg(feature = "whisper")]
+#[cfg(feature = "speech")]
 struct Picked<R: ?Sized> {
     task: ModelTask,
     make: fn(&flikk_models::Model) -> Box<R>,
     runner: Mutex<(&'static str, Arc<R>)>,
 }
 
-#[cfg(feature = "whisper")]
+#[cfg(feature = "speech")]
 impl<R: ?Sized> Picked<R> {
     fn new(task: ModelTask, make: fn(&flikk_models::Model) -> Box<R>) -> Self {
         let model = task.model();
@@ -246,15 +243,13 @@ impl LocalAnalysis {
             results: Mutex::default(),
             absent: Mutex::default(),
             wanted: Mutex::default(),
-            #[cfg(feature = "whisper")]
+            #[cfg(feature = "speech")]
             voice: flikk_models::voice_activity::runner(ModelTask::VoiceActivity.model()),
-            #[cfg(feature = "whisper")]
+            #[cfg(feature = "speech")]
             transcriber: Picked::new(
                 ModelTask::Transcription,
                 flikk_models::transcription::runner,
             ),
-            #[cfg(feature = "aligner")]
-            aligner: flikk_models::word_timing::runner(ModelTask::WordTiming.model()),
             #[cfg(feature = "sounds")]
             sounds: Default::default(),
             vectors: Mutex::default(),
@@ -266,9 +261,9 @@ impl LocalAnalysis {
         }
     }
 
-    /// Whether this build can transcribe (the `whisper` feature).
+    /// Whether this build can transcribe (the `speech` feature).
     pub fn transcription_available() -> bool {
-        cfg!(feature = "whisper")
+        cfg!(feature = "speech")
     }
 
     /// The tasks this build runs on a model, in the order it runs them.
@@ -276,11 +271,8 @@ impl LocalAnalysis {
     /// is missing fails, and the result is kept for the session only.
     pub fn model_tasks() -> Vec<ModelTask> {
         let mut tasks = Vec::new();
-        if cfg!(feature = "whisper") {
+        if cfg!(feature = "speech") {
             tasks.extend([ModelTask::VoiceActivity, ModelTask::Transcription]);
-        }
-        if cfg!(feature = "aligner") {
-            tasks.push(ModelTask::WordTiming);
         }
         if cfg!(feature = "diarizer") {
             tasks.push(ModelTask::Speakers);
@@ -309,11 +301,10 @@ impl LocalAnalysis {
 
     /// The tasks a provider does in place of a local model when it
     /// transcribes.
-    pub fn online_tasks() -> [ModelTask; 4] {
+    pub fn online_tasks() -> [ModelTask; 3] {
         [
             ModelTask::VoiceActivity,
             ModelTask::Transcription,
-            ModelTask::WordTiming,
             ModelTask::Speakers,
         ]
     }
@@ -605,9 +596,8 @@ fn has_script(item: &MediaItem) -> bool {
 struct Progress {
     job: JobProgress,
     steps: Vec<(Step, f32)>,
-    /// The transcription as a GPU job, listed once Whisper takes a turn.
-    #[cfg(feature = "whisper")]
-    transcribing: Arc<flikk_os::gpu::Job>,
+    /// The transcription as a GPU job, listed once the model takes a turn.
+    transcribing: Arc<gpu::Job>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -615,7 +605,6 @@ enum Step {
     Audio,
     Speech,
     Transcript,
-    Words,
     Speakers,
     Sounds,
     Beats,
@@ -628,14 +617,21 @@ impl Progress {
         self.job.cancelled()
     }
 
-    /// How Whisper's stretches take GPU turns: as the transcription job,
-    /// given up once the job is cancelled.
-    #[cfg(feature = "whisper")]
-    fn transcribing(&self) -> flikk_os::gpu::Unit<'_> {
-        flikk_os::gpu::Unit::Job {
+    /// What the transcription model reports its progress to (the
+    /// transcript step and the GPU job), and how its pieces take GPU
+    /// turns: as that job, given up once the job is cancelled.
+    fn transcribing(&self) -> (flikk_models::transcription::Progress, gpu::Unit<'_>) {
+        let step = self.step(Step::Transcript);
+        let listed = self.transcribing.clone();
+        let report = Arc::new(move |f| {
+            step(f);
+            listed.progress(f);
+        });
+        let unit = gpu::Unit::Job {
             job: &self.transcribing,
             cancel: self.job.cancel_flag(),
-        }
+        };
+        (report, unit)
     }
 
     /// Callback for `step` reporting its own 0..1; it does nothing for a
@@ -823,16 +819,12 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
         if plan.online.is_some() {
             weights.push((Step::Transcript, 6.0));
         } else if plan.speech {
-            if cfg!(feature = "whisper") {
+            if cfg!(feature = "speech") {
                 weights.push((Step::Speech, 0.5));
             }
             if steps.transcript {
-                if script.is_none() {
-                    weights.push((Step::Transcript, 6.0));
-                }
-                if cfg!(feature = "aligner") {
-                    weights.push((Step::Words, 3.0));
-                }
+                // A script is heard too, to time its words.
+                weights.push((Step::Transcript, 6.0));
                 if steps.speakers() && script.is_none() {
                     weights.push((Step::Speakers, 3.0));
                 }
@@ -851,13 +843,12 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
     let progress = Progress {
         job: job.clone(),
         steps: weights,
-        #[cfg(feature = "whisper")]
-        transcribing: Arc::new(flikk_os::gpu::Job::new(
+        transcribing: Arc::new(gpu::Job::new(
             format!("Transcription: {}", file_name(&item.path)),
             if job.asked() {
-                flikk_os::gpu::Level::Asked
+                gpu::Level::Asked
             } else {
-                flikk_os::gpu::Level::Background
+                gpu::Level::Background
             },
         )),
     };
@@ -919,9 +910,8 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
                     steps.speakers(),
                     &progress,
                 ) {
-                    // Its times stay as it aligned them: the edges measured
-                    // on the audio are for Whisper's, which start late and
-                    // end early, and pulled good ones off the words.
+                    // Its times stay as it aligned them: edges measured on
+                    // the audio pulled good ones off the words.
                     Ok((t, heard)) => {
                         analysis.speech = vad::from_words(&t.words);
                         events = heard;
@@ -936,12 +926,11 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
                 if cancel() {
                     return Err(CANCELLED.into());
                 }
-                let Voice { speech, stretches } =
-                    listen(shared, &audio, &progress).unwrap_or_else(|e| {
-                        problems.push(format!("voice activity: {e:#}"));
-                        Voice::energy(&audio)
-                    });
-                analysis.speech = speech;
+                let voice = listen(shared, &audio, &progress).unwrap_or_else(|e| {
+                    problems.push(format!("voice activity: {e:#}"));
+                    Voice::energy(&audio)
+                });
+                analysis.speech = voice.speech.clone();
                 if cancel() {
                     return Err(CANCELLED.into());
                 }
@@ -949,67 +938,26 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
                     let end = Time::from_secs_f64(audio.len() as f64 / ffmpeg::SAMPLE_RATE as f64);
                     let mut t = written(task, stream, script, marks);
                     align::spread(&mut t.words, &analysis.speech, Time::ZERO, end);
-                    let words = progress.step(Step::Words);
-                    match follow_script(
-                        shared,
-                        &audio,
-                        &analysis.speech,
-                        &sound,
-                        &mut t.words,
-                        &words,
-                    ) {
+                    let (heard, unit) = progress.transcribing();
+                    match script::follow(shared, &audio, &voice, &mut t.words, heard, unit) {
                         Ok(true) => {}
                         Ok(false) => align::refine(&mut t.words, &levels, &sound),
                         Err(e) => {
                             align::refine(&mut t.words, &levels, &sound);
-                            problems.push(format!("word alignment: {e:#}"));
+                            problems.push(format!("script: {e:#}"));
                         }
                     }
                     one_speaker(&mut t);
                     analysis.transcript = Some(t);
                 } else if steps.transcript {
-                    let transcript = transcript(
-                        shared,
-                        task,
-                        stream,
-                        &audio,
-                        &analysis.speech,
-                        stretches.as_deref(),
-                        &progress,
-                    );
+                    let transcript = transcript(shared, task, stream, &audio, &voice, &progress);
                     if cancel() {
                         return Err(CANCELLED.into());
                     }
                     match transcript {
+                        // Its times stay as the model heard them, as a
+                        // provider's do.
                         Ok(Some(mut t)) => {
-                            // Edges measured on the audio only where the
-                            // aligner can't place the words: measured
-                            // first, they moved the last word of a phrase
-                            // over the pause after it, and the aligner
-                            // followed.
-                            let words = progress.step(Step::Words);
-                            match align_words(shared, &audio, &t.language, &mut t.words, &words) {
-                                Ok(true) => {}
-                                Ok(false) => align::refine(&mut t.words, &levels, &sound),
-                                Err(e) => {
-                                    align::refine(&mut t.words, &levels, &sound);
-                                    problems.push(format!("word alignment: {e:#}"));
-                                }
-                            }
-                            if cancel() {
-                                return Err(CANCELLED.into());
-                            }
-                            // After the aligner, so that a hole is where no
-                            // word is.
-                            let speech = &analysis.speech;
-                            if let Err(e) = fill_holes(shared, &audio, speech, &mut t, &progress) {
-                                problems.push(format!("transcript: {e:#}"));
-                            }
-                            if cancel() {
-                                return Err(CANCELLED.into());
-                            }
-                            // After the aligner, so each word is heard
-                            // where it is.
                             if !steps.speakers() {
                                 one_speaker(&mut t);
                             } else if let Err(e) =
@@ -1115,8 +1063,8 @@ fn run(shared: &Shared, task: &Task, job: &JobProgress) -> Result<(), String> {
 /// Where someone talks in an item's audio.
 struct Voice {
     speech: Vec<TimeRange>,
-    /// The stretches of it Whisper hears, in samples; `None` when Silero
-    /// did not hear them.
+    /// The stretches of it the transcription model hears, in samples;
+    /// `None` when Silero did not hear them.
     stretches: Option<Vec<Range<usize>>>,
 }
 
@@ -1132,7 +1080,7 @@ impl Voice {
 
 /// What the voice activity model hears in `audio`; the energy VAD stands
 /// in for it in a build without it, or when the model is missing.
-#[cfg(feature = "whisper")]
+#[cfg(feature = "speech")]
 fn listen(shared: &Shared, audio: &[f32], progress: &Progress) -> anyhow::Result<Voice> {
     if !ModelTask::VoiceActivity.model().is_downloaded() {
         return Ok(Voice::energy(audio));
@@ -1144,22 +1092,21 @@ fn listen(shared: &Shared, audio: &[f32], progress: &Progress) -> anyhow::Result
     })
 }
 
-#[cfg(not(feature = "whisper"))]
+#[cfg(not(feature = "speech"))]
 fn listen(_shared: &Shared, audio: &[f32], _progress: &Progress) -> anyhow::Result<Voice> {
     Ok(Voice::energy(audio))
 }
 
-/// The words in the `stretches` of `audio` Silero heard; without them,
-/// only an item the energy VAD finds no `speech` in is transcribed (as
-/// nothing). `Ok(None)` when this build cannot transcribe.
-#[cfg(feature = "whisper")]
+/// The words said in `audio`, where `voice` is what was heard of it:
+/// those in the stretches Silero heard. Without them, only an item the
+/// energy VAD finds no speech in is transcribed (as nothing). `Ok(None)`
+/// when this build cannot transcribe.
 fn transcript(
     shared: &Shared,
     task: &Task,
     stream: u32,
     audio: &[f32],
-    speech: &[TimeRange],
-    stretches: Option<&[Range<usize>]>,
+    voice: &Voice,
     progress: &Progress,
 ) -> anyhow::Result<Option<Transcript>> {
     let language = task
@@ -1167,39 +1114,59 @@ fn transcript(
         .language
         .as_deref()
         .and_then(|tag| iso_639_1(shared, tag));
-    let mut words = Vec::new();
-    let mut detected = language.map(str::to_string);
-    // Whisper invents words in silence and over music; it hears only the
+    // The model invents words in silence and over music; it hears only the
     // speech Silero finds, and only runs when someone talks.
-    let stretches = match stretches {
-        Some(stretches) => stretches,
-        None if speech.is_empty() => &[],
-        None => anyhow::bail!("Whisper waits for the voice activity model"),
+    let stretches = match &voice.stretches {
+        Some(stretches) => stretches.as_slice(),
+        None if voice.speech.is_empty() || !LocalAnalysis::transcription_available() => &[],
+        None => anyhow::bail!("transcription waits for the voice activity model"),
     };
-    if !stretches.is_empty() {
-        let step = progress.step(Step::Transcript);
-        let listed = progress.transcribing.clone();
-        let out = shared.transcriber.get().transcribe(
-            audio,
-            stretches,
-            language,
-            Arc::new(move |f| {
-                step(f);
-                listed.progress(f);
-            }),
-            progress.transcribing(),
-        )?;
-        words = out.words;
-        detected = Some(out.language);
-    }
+    let (heard, unit) = progress.transcribing();
+    let Some(heard) = transcribe(shared, audio, stretches, language, heard, unit)? else {
+        return Ok(None);
+    };
     Ok(Some(Transcript {
         fingerprint: task.fingerprint.clone(),
         audio_stream: stream,
-        language: detected.unwrap_or_else(|| "und".into()),
-        words,
+        language: heard.language.unwrap_or("und").into(),
+        words: heard.words,
         speakers: Vec::new(),
         engine: Some(ModelTask::Transcription.model().id.to_owned()),
     }))
+}
+
+/// The words the transcription model hears in the `stretches` (in samples)
+/// of `audio`, said in `language` or in the one the model tells, taking
+/// GPU turns as `unit`. `Ok(None)` when this build cannot transcribe.
+#[cfg(feature = "speech")]
+fn transcribe(
+    shared: &Shared,
+    audio: &[f32],
+    stretches: &[Range<usize>],
+    language: Option<&str>,
+    progress: flikk_models::transcription::Progress,
+    unit: gpu::Unit<'_>,
+) -> anyhow::Result<Option<Transcribed>> {
+    if stretches.is_empty() {
+        let language = language.and_then(|tag| shared.transcriber.get().language(tag));
+        let words = Vec::new();
+        return Ok(Some(Transcribed { language, words }));
+    }
+    let transcriber = shared.transcriber.get();
+    let heard = transcriber.transcribe(audio, stretches, language, progress, unit)?;
+    Ok(Some(heard))
+}
+
+#[cfg(not(feature = "speech"))]
+fn transcribe(
+    _shared: &Shared,
+    _audio: &[f32],
+    _stretches: &[Range<usize>],
+    _language: Option<&str>,
+    _progress: flikk_models::transcription::Progress,
+    _unit: gpu::Unit<'_>,
+) -> anyhow::Result<Option<Transcribed>> {
+    Ok(None)
 }
 
 /// The transcript of a voiceover, as `script` is written: no times yet, and
@@ -1391,476 +1358,6 @@ fn hear(
     Ok(None)
 }
 
-/// Fit `words`, said in `language`, to the audio with the alignment model;
-/// whether it did. A language it does not know keeps the edges measured
-/// on the audio, for good.
-#[cfg(feature = "aligner")]
-fn align_words(
-    shared: &Shared,
-    audio: &[f32],
-    language: &str,
-    words: &mut [Word],
-    progress: &dyn Fn(f32),
-) -> anyhow::Result<bool> {
-    if words.is_empty()
-        || !ModelTask::WordTiming.model().is_downloaded()
-        || !shared.aligner.supports(language)
-    {
-        return Ok(false);
-    }
-    shared.aligner.align(audio, words, progress)?;
-    Ok(true)
-}
-
-#[cfg(not(feature = "aligner"))]
-fn align_words(
-    _shared: &Shared,
-    _audio: &[f32],
-    _language: &str,
-    _words: &mut [Word],
-    _progress: &dyn Fn(f32),
-) -> anyhow::Result<bool> {
-    Ok(false)
-}
-
-/// A stretch the aligner hears of a voiceover, with the words expected in
-/// its first [`EXPECTED`]. Words it puts after [`KEPT`] go again with the
-/// next stretch, so a word the model ran out of audio for is heard again.
-#[cfg(feature = "aligner")]
-const HEARD: Time = Time(FLICKS_PER_SECOND * 30);
-#[cfg(feature = "aligner")]
-const EXPECTED: Time = Time(FLICKS_PER_SECOND * 25);
-#[cfg(feature = "aligner")]
-const KEPT: Time = Time(FLICKS_PER_SECOND * 27);
-/// A stretch with more of its words squeezed into one step than this, apart
-/// from its longest run of them, doesn't follow the audio. Well heard it is
-/// a tenth at most; a passage of the script that isn't said, squeezed where
-/// it is, makes one run.
-#[cfg(feature = "aligner")]
-const LOST: f32 = 0.15;
-
-/// Fit a script's `words` to the audio with the alignment model, a stretch
-/// at a time, each from where the last word placed ended; whether it did.
-/// How long a script takes is only known roughly, and that adds up over
-/// minutes: an error at one stretch doesn't reach the next.
-///
-/// A stretch can't hear past a long pause, so pauses are shortened first
-/// ([`Shortened`]). A passage of the script that isn't said leaves the
-/// words after it late, and a stretch never hears before where the last
-/// one ended; such a stretch squeezes its words, and the words whose audio
-/// is behind it are left where it starts ([`catch_up`]).
-#[cfg(feature = "aligner")]
-fn follow_script(
-    shared: &Shared,
-    audio: &[f32],
-    speech: &[TimeRange],
-    sound: &[bool],
-    words: &mut [Word],
-    progress: &dyn Fn(f32),
-) -> anyhow::Result<bool> {
-    if !ModelTask::WordTiming.model().is_downloaded() {
-        return Ok(false);
-    }
-    let read = Shortened::new(audio, speech, sound);
-    let speech: Vec<TimeRange> = speech.iter().map(|r| read.shorten(*r)).collect();
-    let hear = |audio: &[f32], run: &mut [Word]| shared.aligner.align(audio, run, &|_| {});
-    let end = read.end();
-    let (mut from, mut done) = (Time::ZERO, 0);
-    // Where the stretch before started.
-    let mut before = (Time::ZERO, 0);
-    while done < words.len() {
-        progress(done as f32 / words.len() as f32);
-        let mut heard = Stretch::hear(&read.audio, &speech, &mut words[done..], from, &hear)?;
-        if heard.lost() {
-            let skip = catch_up(&read.audio, &speech, &mut words[done..], from, &hear)?;
-            if skip > 0 {
-                for word in &mut words[done..done + skip] {
-                    word.range = TimeRange::new(from, from);
-                }
-                // The passage not said is likely in the stretch before:
-                // heard again up to here, the model has to squeeze it.
-                let (lo, back) = before;
-                let again = &mut words[back..done + skip];
-                hear_between(&read.audio, &speech, again, lo, from, &hear)?;
-                done += skip;
-                heard = Stretch::hear(&read.audio, &speech, &mut words[done..], from, &hear)?;
-            }
-        }
-        for (word, placed) in words[done..].iter_mut().zip(&heard.run[..heard.kept]) {
-            word.range = placed.range.shift(heard.start);
-        }
-        before = (from, done);
-        done += heard.kept;
-        from = words[done - 1].range.end.min(end);
-    }
-    for word in words.iter_mut() {
-        word.range = read.restore(read.one_side(word.range, &speech));
-    }
-    progress(1.0);
-    Ok(true)
-}
-
-#[cfg(not(feature = "aligner"))]
-fn follow_script(
-    _shared: &Shared,
-    _audio: &[f32],
-    _speech: &[TimeRange],
-    _sound: &[bool],
-    _words: &mut [Word],
-    _progress: &dyn Fn(f32),
-) -> anyhow::Result<bool> {
-    Ok(false)
-}
-
-/// The aligner hearing `audio` with a run of words timed in it.
-#[cfg(feature = "aligner")]
-type Hear<'a> = dyn Fn(&[f32], &mut [Word]) -> anyhow::Result<()> + 'a;
-
-/// The sample of 16 kHz `audio` at `t`.
-#[cfg(feature = "aligner")]
-fn at(audio: &[f32], t: Time) -> usize {
-    ((t.as_secs_f64() * ffmpeg::SAMPLE_RATE as f64) as usize).min(audio.len())
-}
-
-/// How long 16 kHz `audio` lasts.
-#[cfg(feature = "aligner")]
-fn length(audio: &[f32]) -> Time {
-    Time::from_secs_f64(audio.len() as f64 / ffmpeg::SAMPLE_RATE as f64)
-}
-
-/// One stretch of [`follow_script`]: the words heard, times from `start`.
-#[cfg(feature = "aligner")]
-struct Stretch {
-    start: Time,
-    run: Vec<Word>,
-    /// How many of `run` to keep; the rest go again with the next one.
-    kept: usize,
-}
-
-#[cfg(feature = "aligner")]
-impl Stretch {
-    /// [`HEARD`] from where the speech goes on after `from`, with the
-    /// `words` expected in its first [`EXPECTED`]; `words` get rough times.
-    fn hear(
-        audio: &[f32],
-        speech: &[TimeRange],
-        words: &mut [Word],
-        from: Time,
-        hear: &Hear,
-    ) -> anyhow::Result<Self> {
-        Self::hear_for(audio, speech, words, from, hear, (HEARD, EXPECTED, KEPT))
-    }
-
-    fn hear_for(
-        audio: &[f32],
-        speech: &[TimeRange],
-        words: &mut [Word],
-        from: Time,
-        hear: &Hear,
-        (heard, expected, kept): (Time, Time, Time),
-    ) -> anyhow::Result<Self> {
-        let end = length(audio);
-        align::spread(words, speech, from, end);
-        let start = words[0].range.start;
-        let stop = (start + heard).min(end);
-        let last = stop == end;
-        let within = |w: &&Word| last || w.range.end <= start + expected;
-        let taken = words.iter().take_while(within).count().max(1);
-        let mut run = words[..taken].to_vec();
-        for word in &mut run {
-            word.range = word.range.shift(-start);
-        }
-        hear(&audio[at(audio, start)..at(audio, stop)], &mut run)?;
-        let kept = if last {
-            taken
-        } else {
-            let placed = run.iter().take_while(|w| w.range.end <= kept).count();
-            placed.max(taken.div_ceil(2))
-        };
-        Ok(Self { start, run, kept })
-    }
-
-    fn squeezed(&self) -> (f32, f32) {
-        squeezed(&self.run[..self.kept])
-    }
-
-    /// Whether this stretch doesn't follow the audio.
-    fn lost(&self) -> bool {
-        self.kept >= 8 && self.squeezed().1 > LOST
-    }
-}
-
-/// The share of `words` the model squeezed into one step, as it does words
-/// it has no audio for, and of those apart from their longest run.
-#[cfg(feature = "aligner")]
-fn squeezed(words: &[Word]) -> (f32, f32) {
-    let (mut all, mut run, mut longest) = (0, 0, 0);
-    for word in words {
-        if word.range.duration() <= Time::from_millis(30) {
-            all += 1;
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let share = |n: usize| n as f32 / words.len().max(1) as f32;
-    (share(all), share(all - longest))
-}
-
-/// Hear `words` again between `from` and `to`, where the words around them
-/// are; kept when the model follows the audio there but for one run of
-/// words squeezed, the passage not said.
-#[cfg(feature = "aligner")]
-fn hear_between(
-    audio: &[f32],
-    speech: &[TimeRange],
-    words: &mut [Word],
-    from: Time,
-    to: Time,
-    hear: &Hear,
-) -> anyhow::Result<()> {
-    if words.is_empty() || to <= from {
-        return Ok(());
-    }
-    let mut run = words.to_vec();
-    align::spread(&mut run, speech, from, to);
-    let start = run[0].range.start.min(to);
-    for word in &mut run {
-        word.range = word.range.shift(-start);
-    }
-    hear(&audio[at(audio, start)..at(audio, to)], &mut run)?;
-    if squeezed(&run).1 <= LOST / 2.0 {
-        for (word, placed) in words.iter_mut().zip(&run) {
-            word.range = placed.range.shift(start);
-        }
-    }
-    Ok(())
-}
-
-/// How many of `words` were said before `from`, when a stretch from there
-/// is [lost](Stretch::lost): a passage of the script before them wasn't
-/// said, so their audio went to it. Short stretches are heard from words
-/// further on, and the first that follows the audio says: one too far
-/// starts with speech that isn't its words, which the model doesn't
-/// squeeze, and leaves words out, so the fewest. None (0) when a short one
-/// from the first word follows the audio too.
-#[cfg(feature = "aligner")]
-fn catch_up(
-    audio: &[f32],
-    speech: &[TimeRange],
-    words: &mut [Word],
-    from: Time,
-    hear: &Hear,
-) -> anyhow::Result<usize> {
-    /// Words tried further on, by this step, up to this many.
-    const STEP: usize = 3;
-    const FURTHEST: usize = 60;
-    /// Followed: fewer words squeezed than this.
-    const FOLLOWED: f32 = 0.08;
-    let short = (
-        Time(FLICKS_PER_SECOND * 12),
-        Time(FLICKS_PER_SECOND * 10),
-        Time(FLICKS_PER_SECOND * 11),
-    );
-    let furthest = FURTHEST.min(words.len().saturating_sub(8));
-    let mut follows = |skip: usize| -> anyhow::Result<Option<bool>> {
-        let words = &mut words[skip..];
-        let heard = Stretch::hear_for(audio, speech, words, from, hear, short)?;
-        Ok((heard.kept >= 5).then(|| heard.squeezed().0 <= FOLLOWED))
-    };
-    if follows(0)? != Some(false) {
-        return Ok(0);
-    }
-    for skip in (STEP..=furthest).step_by(STEP) {
-        if follows(skip)? == Some(true) {
-            return Ok(skip);
-        }
-    }
-    Ok(0)
-}
-
-/// A voiceover's audio with each long silence, where neither the voice
-/// activity nor the levels hear anything, shortened to [`Shortened::LEFT`]
-/// either side of its middle: a stretch hears 30 s of the read, not of the
-/// pause, and so hears the words after it too.
-#[cfg(feature = "aligner")]
-struct Shortened<'a> {
-    audio: std::borrow::Cow<'a, [f32]>,
-    /// The silences taken out, and where each was in the shortened audio.
-    cuts: Vec<(TimeRange, Time)>,
-}
-
-#[cfg(feature = "aligner")]
-impl<'a> Shortened<'a> {
-    /// Silences longer than this are shortened…
-    const LONG: Time = Time(FLICKS_PER_SECOND * 10);
-    /// …to this much at each end.
-    const LEFT: Time = Time(FLICKS_PER_SECOND * 3);
-
-    /// `sound` comes from [`align::measure`] on `audio`.
-    fn new(audio: &'a [f32], speech: &[TimeRange], sound: &[bool]) -> Self {
-        let frame = |t: Time| (t.0 / Levels::FRAME.0).clamp(0, sound.len() as i64) as usize;
-        let mut quiet: Vec<bool> = sound.iter().map(|s| !s).collect();
-        for r in speech {
-            let to = frame(r.end + Levels::FRAME).max(frame(r.start));
-            quiet[frame(r.start)..to].fill(false);
-        }
-        let (long, left) = (frame(Self::LONG), frame(Self::LEFT));
-        // Only between sounds: a silence at either end holds up nothing.
-        let first = quiet.iter().position(|q| !q).unwrap_or(quiet.len());
-        let last = quiet.iter().rposition(|q| !q).map_or(0, |i| i + 1);
-        let mut silences = Vec::new();
-        let mut i = first;
-        while i < last {
-            let run = quiet[i..last].iter().take_while(|q| **q).count();
-            if run > long {
-                silences.push((i + left)..(i + run - left));
-            }
-            i += run.max(1);
-        }
-        if silences.is_empty() {
-            return Self {
-                audio: audio.into(),
-                cuts: Vec::new(),
-            };
-        }
-        let samples = |f: usize| (f * (ffmpeg::SAMPLE_RATE as usize / 100)).min(audio.len());
-        let time = |s: usize| Time::from_secs_f64(s as f64 / ffmpeg::SAMPLE_RATE as f64);
-        let mut kept = Vec::with_capacity(audio.len());
-        let mut cuts = Vec::new();
-        let mut at = 0;
-        for cut in silences {
-            let (from, to) = (samples(cut.start), samples(cut.end));
-            kept.extend_from_slice(&audio[at..from]);
-            cuts.push((TimeRange::new(time(from), time(to)), time(kept.len())));
-            at = to;
-        }
-        kept.extend_from_slice(&audio[at..]);
-        Self {
-            audio: kept.into(),
-            cuts,
-        }
-    }
-
-    fn end(&self) -> Time {
-        length(&self.audio)
-    }
-
-    /// `range` of the audio, in the shortened audio; it holds no silence
-    /// taken out.
-    fn shorten(&self, range: TimeRange) -> TimeRange {
-        let before = |t: Time| {
-            let cut = self.cuts.iter().filter(|(c, _)| c.end <= t);
-            Time(cut.map(|(c, _)| c.duration().0).sum())
-        };
-        TimeRange::new(
-            range.start - before(range.start),
-            range.end - before(range.end),
-        )
-    }
-
-    /// A word placed over where a silence was taken out, which no word is,
-    /// cut back to the side of it with more `speech`.
-    fn one_side(&self, range: TimeRange, speech: &[TimeRange]) -> TimeRange {
-        let Some(&(_, at)) = self
-            .cuts
-            .iter()
-            .find(|(_, at)| range.start < *at && *at < range.end)
-        else {
-            return range;
-        };
-        let heard = |side: TimeRange| -> i64 {
-            let heard = speech.iter().filter_map(|r| r.intersect(&side));
-            heard.map(|r| r.duration().0).sum()
-        };
-        let (before, after) = (
-            TimeRange::new(range.start, at),
-            TimeRange::new(at, range.end),
-        );
-        if heard(after) >= heard(before) {
-            let resumes = speech.iter().map(|r| r.start).find(|s| *s >= at);
-            TimeRange::new(resumes.unwrap_or(at).min(range.end), range.end)
-        } else {
-            let stops = speech.iter().rev().map(|r| r.end).find(|e| *e <= at);
-            TimeRange::new(range.start, stops.unwrap_or(at).max(range.start))
-        }
-    }
-
-    /// `range` of the shortened audio, in the audio.
-    fn restore(&self, range: TimeRange) -> TimeRange {
-        let after = |t: Time| {
-            let cut = self.cuts.iter().filter(|(_, at)| *at < t);
-            t + Time(cut.map(|(c, _)| c.duration().0).sum())
-        };
-        TimeRange::new(after(range.start), after(range.end))
-    }
-}
-
-/// Hear again, on its own, the `speech` no word of `transcript` was heard
-/// in, and add the words found there, aligned. Whisper now and then gives
-/// one sentence a segment that runs on over seconds of speech it skips, or
-/// takes the short last phrase of a stretch for silence. Stops between
-/// holes once the job is cancelled.
-#[cfg(feature = "whisper")]
-fn fill_holes(
-    shared: &Shared,
-    audio: &[f32],
-    speech: &[TimeRange],
-    transcript: &mut Transcript,
-    progress: &Progress,
-) -> anyhow::Result<()> {
-    let holes = vad::holes(speech, &transcript.words);
-    if holes.is_empty() {
-        return Ok(());
-    }
-    let sample =
-        |t: Time| ((t.as_secs_f64() * ffmpeg::SAMPLE_RATE as f64) as usize).min(audio.len());
-    let language = Some(transcript.language.as_str()).filter(|l| *l != "und");
-    let transcriber = shared.transcriber.get();
-    for hole in holes {
-        if progress.cancelled() {
-            anyhow::bail!(CANCELLED);
-        }
-        // The hole's audio alone: the aligner looks for words seconds
-        // around where they are said, and around a hole is speech already
-        // heard, where it would put the few words found.
-        let heard = &audio[sample(hole.start)..sample(hole.end)];
-        if heard.is_empty() {
-            continue;
-        }
-        let all = 0..heard.len();
-        let mut found = transcriber
-            .transcribe(
-                heard,
-                std::slice::from_ref(&all),
-                language,
-                Arc::new(|_| {}),
-                progress.transcribing(),
-            )?
-            .words;
-        align_words(shared, heard, &transcript.language, &mut found, &|_| {})?;
-        let at = Time::from_secs_f64(sample(hole.start) as f64 / ffmpeg::SAMPLE_RATE as f64);
-        for w in &mut found {
-            w.range = w.range.shift(at);
-        }
-        transcript.words.extend(found);
-    }
-    transcript.words.sort_by_key(|w| w.range.start);
-    Ok(())
-}
-
-#[cfg(not(feature = "whisper"))]
-fn fill_holes(
-    _shared: &Shared,
-    _audio: &[f32],
-    _speech: &[TimeRange],
-    _transcript: &mut Transcript,
-    _progress: &Progress,
-) -> anyhow::Result<()> {
-    Ok(())
-}
-
 /// One speaker for every word of `transcript`.
 fn one_speaker(transcript: &mut Transcript) {
     if transcript.words.is_empty() {
@@ -1899,19 +1396,6 @@ fn attribute_speakers(
     }
 }
 
-#[cfg(not(feature = "whisper"))]
-fn transcript(
-    _shared: &Shared,
-    _task: &Task,
-    _stream: u32,
-    _audio: &[f32],
-    _speech: &[TimeRange],
-    _stretches: Option<&[Range<usize>]>,
-    _progress: &Progress,
-) -> anyhow::Result<Option<Transcript>> {
-    Ok(None)
-}
-
 fn has_audio(item: &MediaItem) -> bool {
     match &item.info {
         Some(info) => !info.audio.is_empty(),
@@ -1946,7 +1430,7 @@ fn choose_stream(shared: &Shared, item: &MediaItem, options: &AnalyzeOptions) ->
 
 /// The two-letter code of a 639-1 or common 639-2 tag, as the
 /// transcription model knows it.
-#[cfg_attr(not(feature = "whisper"), allow(unused_variables))]
+#[cfg_attr(not(feature = "speech"), allow(unused_variables))]
 fn iso_639_1(shared: &Shared, tag: &str) -> Option<&'static str> {
     const CODES: &[(&str, &[&str])] = &[
         ("en", &["eng"]),
@@ -1976,7 +1460,7 @@ fn iso_639_1(shared: &Shared, tag: &str) -> Option<&'static str> {
     {
         return Some(code);
     }
-    #[cfg(feature = "whisper")]
+    #[cfg(feature = "speech")]
     if let Some(code) = shared.transcriber.get().language(tag) {
         return Some(code);
     }

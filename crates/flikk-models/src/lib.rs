@@ -13,8 +13,9 @@
 //!
 //! What the models share sits here: the catalog ([`Task`], [`Model`],
 //! [`ModelFile`]), the model the user picked for each task
-//! ([`Task::pick`]), the audio rates they hear, [`Downloads`], ONNX Runtime
-//! (`onnx.rs`) and the BPE tokenizer (`bpe.rs`).
+//! ([`Task::pick`]), the audio rates they hear, [`Downloads`], transcribe.cpp
+//! (`transcribe.rs`), ONNX Runtime (`onnx.rs`) and the BPE tokenizer
+//! (`bpe.rs`).
 //!
 //! Nothing is downloaded unless the user asks ([`Downloads::start`]);
 //! until then a runner whose files are missing fails, saying so
@@ -22,14 +23,13 @@
 //! `MODEL` in the task's `MODELS` and an arm in the task's `runner`.
 
 pub mod beats;
-#[cfg(any(feature = "aligner", feature = "sounds"))]
+#[cfg(feature = "sounds")]
 mod bpe;
 pub mod depth;
 mod download;
 pub mod interpolation;
 pub mod matting;
 #[cfg(any(
-    feature = "aligner",
     feature = "diarizer",
     feature = "sounds",
     feature = "segment",
@@ -42,9 +42,10 @@ pub mod segmentation;
 pub mod sound_search;
 pub mod sound_tagging;
 pub mod speakers;
+#[cfg(feature = "speech")]
+mod transcribe;
 pub mod transcription;
 pub mod voice_activity;
-pub mod word_timing;
 
 pub use download::{Downloads, Status};
 
@@ -56,7 +57,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Samples per second of the mono audio the speech models hear: voice
-/// activity, transcription, word timing and speakers.
+/// activity, transcription and speakers.
 pub const SPEECH_RATE: u32 = 16_000;
 
 /// Samples per second of the mono audio the sound models hear: sound
@@ -90,7 +91,6 @@ impl Windows {
 pub enum Task {
     VoiceActivity,
     Transcription,
-    WordTiming,
     Speakers,
     SoundTagging,
     Beats,
@@ -108,10 +108,9 @@ pub enum Task {
 impl Task {
     /// In the order analysis runs them, then subject masks, optical flow,
     /// person masks and depth.
-    pub const ALL: [Task; 11] = [
+    pub const ALL: [Task; 10] = [
         Task::VoiceActivity,
         Task::Transcription,
-        Task::WordTiming,
         Task::Speakers,
         Task::SoundTagging,
         Task::Beats,
@@ -126,7 +125,6 @@ impl Task {
         match self {
             Task::VoiceActivity => "Silence detection",
             Task::Transcription => "Transcription",
-            Task::WordTiming => "Word timing",
             Task::Speakers => "Speaker labels",
             Task::SoundTagging => "Sound labels",
             Task::Beats => "Beat detection",
@@ -143,7 +141,6 @@ impl Task {
         match self {
             Task::VoiceActivity => voice_activity::MODELS,
             Task::Transcription => transcription::MODELS,
-            Task::WordTiming => word_timing::MODELS,
             Task::Speakers => speakers::MODELS,
             Task::SoundTagging => sound_tagging::MODELS,
             Task::Beats => beats::MODELS,
@@ -201,10 +198,32 @@ pub fn restore_picks(ids: &[String]) {
     }
 }
 
+/// The files of the models earlier versions ran and this one does not:
+/// Whisper's two sizes and the Qwen3 word aligner.
+const RETIRED: [&str; 5] = [
+    "ggml-small-q8_0.bin",
+    "ggml-large-v3-turbo-q8_0.bin",
+    "qwen3-forced-aligner-0.6b-q4.onnx",
+    "qwen3-forced-aligner-vocab.json",
+    "qwen3-forced-aligner-merges.txt",
+];
+
+/// Delete what earlier versions downloaded of the models this one does not
+/// run, from `paths::models()`: gigabytes that no row in Settings lists or
+/// deletes any more.
+pub fn remove_retired() {
+    for name in RETIRED {
+        let file = paths::models().join(name);
+        for path in [download::part_path(&file), file] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// One model as the user sees it: a name, and the files it is made of.
 #[derive(Debug)]
 pub struct Model {
-    /// Stable key for downloads and settings: "whisper-small-q8".
+    /// Stable key for downloads and settings: "silero-vad-6.2".
     pub id: &'static str,
     pub name: &'static str,
     pub files: &'static [ModelFile],

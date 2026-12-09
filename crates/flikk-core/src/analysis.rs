@@ -12,12 +12,13 @@ pub const ANALYSIS_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
-    /// Where the word sounds: Whisper's estimate, moved onto the audio so
-    /// that its edges sit at the pauses around it, then onto the letters a
-    /// forced aligner hears.
+    /// Where the word sounds, as what transcribed it heard it. A word of
+    /// a script nothing heard is placed on the audio, its edges at the
+    /// pauses around it.
     pub range: TimeRange,
     pub text: String,
-    /// 0..1 from the recognizer; the caption pass flags low values (PRD recipes).
+    /// 0..1 from the recognizer, 1 from one that gives none; the caption
+    /// pass flags low values (PRD recipes).
     pub confidence: f32,
     /// The voice heard saying it, or `None` when that is unclear.
     pub speaker: Option<SpeakerId>,
@@ -38,7 +39,7 @@ pub struct Transcript {
     pub language: String,
     pub words: Vec<Word>,
     pub speakers: Vec<Speaker>,
-    /// What transcribed it: a local model's id ("whisper-small-q8"), a
+    /// What transcribed it: a local model's id ("cohere-transcribe-2.0-nano-q8"), a
     /// provider's model ("elevenlabs/scribe_v2"), or "script" for a
     /// voiceover, whose words are known.
     #[serde(default, skip_serializing_if = "Option::is_none")]

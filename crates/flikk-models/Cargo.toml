@@ -6,17 +6,16 @@ edition.workspace = true
 # Each feature builds the runners of a family of tasks; without it the
 # models stay in the catalog (listed, downloadable) but cannot be run.
 [features]
-# Voice activity and transcription, run by whisper.cpp.
-whisper = ["dep:whisper-rs"]
-# whisper.cpp (and with `mlx`, MLX) on the GPU, with the CPU when the
+# Voice activity and transcription, run by transcribe.cpp, which CMake
+# builds from source.
+speech = ["dep:transcribe-cpp"]
+# transcribe.cpp (and with `mlx`, MLX) on the GPU, with the CPU when the
 # machine has none. Each one needs its SDK at build time: Metal (Xcode),
-# Vulkan (the Vulkan SDK, or `glslc` and the Vulkan headers).
-metal = ["whisper-rs?/metal", "mlx-rs?/metal", "mlx-rs?/accelerate"]
-vulkan = ["whisper-rs?/vulkan"]
-# Word timing, run by ONNX Runtime, which is downloaded and linked
-# statically at build time.
-aligner = ["dep:ort", "dep:serde_json", "dep:unicode-normalization"]
-# Speakers, run by ONNX Runtime.
+# Vulkan (the Vulkan SDK, or `glslc` and the Vulkan and SPIR-V headers).
+metal = ["transcribe-cpp?/metal", "mlx-rs?/metal", "mlx-rs?/accelerate"]
+vulkan = ["transcribe-cpp?/vulkan"]
+# Speakers, run by ONNX Runtime, which is downloaded and linked statically
+# at build time.
 diarizer = ["dep:ort"]
 # Sound tagging, beats and sound search, run by ONNX Runtime.
 sounds = ["dep:ort", "dep:serde_json", "dep:unicode-normalization"]
@@ -51,5 +50,5 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"], optional = true }
 serde_json = { workspace = true, optional = true }
 unicode-normalization = { version = "0.1", optional = true }
-whisper-rs = { version = "0.16", optional = true }
+transcribe-cpp = { version = "0.6", default-features = false, optional = true }
 mlx-rs = { version = "0.33", default-features = false, optional = true }

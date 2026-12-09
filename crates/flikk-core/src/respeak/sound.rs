@@ -34,7 +34,7 @@ const GAIN_MAX_DB: f32 = 24.0;
 /// Have the provider say `fix`'s sentence in `reading`'s voice, and make
 /// the recording of its new words to cut in, `source` being the item they
 /// replace. A voiceover item, not in the pool yet. Slow: a request, then
-/// decoding and the aligner.
+/// decoding and timing its words.
 pub fn make(
     fix: &Fix,
     source: &MediaItem,

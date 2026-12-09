@@ -1,9 +1,9 @@
-//! Whisper on the CPU where Windows has no Vulkan. whisper.cpp's Vulkan
-//! backend links the Vulkan loader, `vulkan-1.dll`, which comes with a GPU
-//! driver; `build.rs` delays loading it until Whisper first runs. When it
-//! is missing, this hook stands in a `vkGetInstanceProcAddr` under which
-//! Vulkan fails to start, and whisper.cpp falls back to the CPU as it does
-//! on a machine without a GPU.
+//! Transcription on the CPU where Windows has no Vulkan. transcribe.cpp's
+//! Vulkan backend (ggml's) links the Vulkan loader, `vulkan-1.dll`, which
+//! comes with a GPU driver; `build.rs` delays loading it until a speech
+//! model first runs. When it is missing, this hook stands in a
+//! `vkGetInstanceProcAddr` under which Vulkan fails to start, and ggml
+//! falls back to the CPU as it does on a machine without a GPU.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null;
@@ -59,7 +59,7 @@ unsafe extern "system" fn on_failure(notify: u32, info: *const DelayLoadInfo) ->
 }
 
 /// Vulkan's entry point without Vulkan: it has only
-/// `vkEnumerateInstanceVersion`, which fails. whisper.cpp asks for the
+/// `vkEnumerateInstanceVersion`, which fails. ggml asks for the
 /// version first, before any other Vulkan function.
 unsafe extern "system" fn get_instance_proc_addr(
     _instance: *mut c_void,

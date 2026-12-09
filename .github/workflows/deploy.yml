@@ -77,7 +77,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # whisper.cpp's Vulkan backend needs glslc and the Vulkan headers;
+      # transcribe.cpp's Vulkan backend needs glslc and the Vulkan and
+      # SPIR-V headers;
       # GPUI and cpal their windowing, font and audio libraries.
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -85,7 +86,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q \
             build-essential cmake pkg-config clang libclang-dev \
-            glslc libvulkan-dev \
+            glslc libvulkan-dev spirv-headers \
             libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-xcb-dev libxcb1-dev
@@ -104,7 +105,7 @@ jobs:
           "C:\VulkanSDK\$env:VULKAN_VERSION\Bin" >> $env:GITHUB_PATH
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
 
-      # whisper.cpp's Vulkan backend builds its shader generator as a CMake
+      # transcribe.cpp's Vulkan backend builds its shader generator as a CMake
       # project nested deep in cargo's build folder; under the checkout its
       # paths pass Windows' 260 characters, which MSBuild's file tracker
       # can't open (FTK1011). A short target folder keeps them under.
@@ -134,12 +135,13 @@ jobs:
           # Where mlx-sys writes mlx.metallib, for package.sh to bundle.
           echo "MLX_RS_METAL_PATH=$RUNNER_TEMP/mlx-metal" >>"$GITHUB_ENV"
 
-      # whisper.cpp otherwise builds for the runner's own CPU: with AVX-512
-      # there, it crashes on every PC without it the first time a model
-      # runs. Off, it builds for AVX2. whisper-rs-sys hands GGML_* to CMake.
-      - name: Build whisper.cpp for any x86-64 CPU
+      # transcribe.cpp otherwise builds for the runner's own CPU: with
+      # AVX-512 there, it crashes on every PC without it the first time a
+      # model runs. Off, it builds for AVX2. transcribe-cpp-sys hands
+      # TRANSCRIBE_CMAKE_ARGS to CMake; on macOS it is off already.
+      - name: Build transcribe.cpp for any x86-64 CPU
         if: runner.os != 'macOS'
-        run: echo "GGML_NATIVE=OFF" >>"$GITHUB_ENV"
+        run: echo "TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF" >>"$GITHUB_ENV"
 
       - name: Build
         run: cargo build --release --locked -p flikk -p flikk-agent
